@@ -49,7 +49,15 @@ hidden data, and device identifiers are deliberately not exported.
 The expected input is a trusted local directory holding stable training
 copies. The tool makes a best-effort check for concurrent changes using
 file identity, size, modification time, and inode change time while
-reading. This is not a secure sandbox against another process actively
+reading, where available. On POSIX, pathname and descriptor snapshots
+are compared directly as well as independently. On Windows, pathname
+stat and descriptor fstat may expose different file IDs and timestamp
+precision; the toolkit compares each source against itself before and
+after reading, and checks regular-file type and size across sources.
+It therefore cannot establish that the pathname and descriptor refer to
+the same file as strongly on Windows. The reported modification time
+comes from the stable pathname snapshot on both platforms.
+This is not a secure sandbox against another process actively
 replacing ancestor directories or changing files during the operation.
 Platform differences, hardlinks, mounted filesystems and filesystem
 metadata limitations can weaken assumptions about file identity. Run

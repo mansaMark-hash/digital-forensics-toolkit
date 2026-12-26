@@ -15,6 +15,7 @@ MAX_BYTES = 100 * 1024 * 1024
 MAX_FILES = 100
 MAX_REPORT_BYTES = 1024 * 1024
 BUFFER_SIZE = 64 * 1024
+WINDOWS = os.name == "nt"
 
 
 class ToolkitError(ValueError):
@@ -69,7 +70,23 @@ def resolve_evidence(root, name):
 
 
 def signature(info):
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    return (
+        stat.S_IFMT(info.st_mode), info.st_dev, info.st_ino,
+        info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+    )
+
+
+def matches_path_snapshot(path_info, descriptor_info):
+    """Compare pathname and handle metadata only where the fields agree."""
+    if WINDOWS:
+        # Windows path stat and descriptor fstat can expose differing file IDs
+        # and timestamp precision. Compare each source against itself below.
+        return (
+            stat.S_ISREG(path_info.st_mode)
+            and stat.S_ISREG(descriptor_info.st_mode)
+            and path_info.st_size == descriptor_info.st_size
+        )
+    return signature(path_info) == signature(descriptor_info)
 
 
 def inspect_file(root, name):
@@ -86,7 +103,7 @@ def inspect_file(root, name):
     descriptor = os.open(path, flags)
     with os.fdopen(descriptor, "rb") as stream:
         start = os.fstat(stream.fileno())
-        if not stat.S_ISREG(start.st_mode) or signature(start) != signature(before):
+        if not stat.S_ISREG(start.st_mode) or not matches_path_snapshot(before, start):
             raise ToolkitError(f"File changed before reading: {name}")
         digest = hashlib.sha256()
         total = 0
@@ -97,13 +114,18 @@ def inspect_file(root, name):
             digest.update(chunk)
         end = os.fstat(stream.fileno())
     current = path.stat(follow_symlinks=False)
-    if signature(start) != signature(end) or signature(start) != signature(current) or total != start.st_size:
+    if (
+        signature(start) != signature(end)
+        or signature(before) != signature(current)
+        or not matches_path_snapshot(current, end)
+        or total != start.st_size
+    ):
         raise ToolkitError(f"File changed while reading: {name}. Retry on a stable copy.")
     return {
         "path": name,
         "size_bytes": total,
         "sha256": digest.hexdigest(),
-        "modified_utc": utc_timestamp(start.st_mtime_ns),
+        "modified_utc": utc_timestamp(before.st_mtime_ns),
     }
 
 

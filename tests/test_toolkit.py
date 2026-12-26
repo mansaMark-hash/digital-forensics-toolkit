@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -95,6 +96,75 @@ class ToolkitTests(unittest.TestCase):
     def test_size_limit(self):
         with patch.object(toolkit, "MAX_BYTES", 4):
             with self.assertRaises(toolkit.ToolkitError):
+                self.inventory()
+
+    def test_windows_path_and_descriptor_metadata_can_differ(self):
+        original_fstat = os.fstat
+
+        def windows_style_fstat(descriptor):
+            actual = original_fstat(descriptor)
+            return SimpleNamespace(
+                st_mode=actual.st_mode, st_dev=0, st_ino=0,
+                st_size=actual.st_size,
+                st_mtime_ns=actual.st_mtime_ns // 1_000_000_000 * 1_000_000_000,
+                st_ctime_ns=actual.st_ctime_ns // 1_000_000_000 * 1_000_000_000,
+            )
+
+        expected = self.note.stat()
+        with patch.object(toolkit, "WINDOWS", True), patch.object(toolkit.os, "fstat", side_effect=windows_style_fstat):
+            record = self.inventory()["files"][0]
+        self.assertEqual(record["modified_utc"], toolkit.utc_timestamp(expected.st_mtime_ns))
+        self.assertEqual(record["sha256"], hashlib.sha256(self.note.read_bytes()).hexdigest())
+
+    def test_posix_path_and_descriptor_identity_mismatch_rejected(self):
+        info = self.note.stat()
+        replaced = SimpleNamespace(
+            st_mode=info.st_mode, st_dev=info.st_dev, st_ino=info.st_ino + 1,
+            st_size=info.st_size, st_mtime_ns=info.st_mtime_ns,
+            st_ctime_ns=info.st_ctime_ns,
+        )
+        with patch.object(toolkit, "WINDOWS", False):
+            self.assertFalse(toolkit.matches_path_snapshot(info, replaced))
+
+    def test_windows_descriptor_size_mismatch_rejected(self):
+        info = self.note.stat()
+        changed = SimpleNamespace(st_mode=info.st_mode, st_size=info.st_size + 1)
+        with patch.object(toolkit, "WINDOWS", True):
+            self.assertFalse(toolkit.matches_path_snapshot(info, changed))
+
+    def test_same_descriptor_change_detected_on_windows(self):
+        original_fstat = os.fstat
+        calls = 0
+
+        def changing_fstat(descriptor):
+            nonlocal calls
+            actual = original_fstat(descriptor)
+            calls += 1
+            return SimpleNamespace(
+                st_mode=actual.st_mode, st_dev=actual.st_dev, st_ino=actual.st_ino,
+                st_size=actual.st_size, st_mtime_ns=actual.st_mtime_ns + calls,
+                st_ctime_ns=actual.st_ctime_ns,
+            )
+
+        with patch.object(toolkit, "WINDOWS", True), patch.object(toolkit.os, "fstat", side_effect=changing_fstat):
+            with self.assertRaisesRegex(toolkit.ToolkitError, "changed while reading"):
+                self.inventory()
+
+    def test_path_metadata_change_detected_on_windows(self):
+        original_fstat = os.fstat
+        calls = 0
+
+        def changing_path_fstat(descriptor):
+            nonlocal calls
+            actual = original_fstat(descriptor)
+            calls += 1
+            if calls == 2:
+                timestamp = self.note.stat().st_mtime_ns + 4_000_000_000
+                os.utime(self.note, ns=(timestamp, timestamp))
+            return actual
+
+        with patch.object(toolkit, "WINDOWS", True), patch.object(toolkit.os, "fstat", side_effect=changing_path_fstat):
+            with self.assertRaisesRegex(toolkit.ToolkitError, "changed while reading"):
                 self.inventory()
 
     def test_file_count_limit(self):
